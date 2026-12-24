@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="face" cx="45%" cy="40%" r="65%">
+      <stop offset="0%" stop-color="#FFE45C"/>
+      <stop offset="70%" stop-color="#FFD21E"/>
+      <stop offset="100%" stop-color="#F5B800"/>
+    </radialGradient>
+  </defs>
+
+  <!-- тень -->
+  <ellipse cx="262" cy="278" rx="220" ry="220" fill="#00000022"/>
+
+  <!-- лицо -->
+  <circle cx="256" cy="256" r="220" fill="url(#face)" stroke="#D99E00" stroke-width="10"/>
+
+  <!-- блик -->
+  <ellipse cx="180" cy="130" rx="70" ry="40" fill="#FFFFFF" opacity="0.25" transform="rotate(-25 180 130)"/>
+
+  <!-- глаза -->
+  <ellipse cx="180" cy="200" rx="30" ry="45" fill="#3A2E00"/>
+  <ellipse cx="332" cy="200" rx="30" ry="45" fill="#3A2E00"/>
+  <ellipse cx="190" cy="185" rx="10" ry="15" fill="#FFFFFF" opacity="0.6"/>
+  <ellipse cx="342" cy="185" rx="10" ry="15" fill="#FFFFFF" opacity="0.6"/>
+
+  <!-- улыбка -->
+  <path d="M 140 300 Q 256 420 372 300 Q 256 370 140 300 Z" fill="#3A2E00"/>
+  <path d="M 140 300 Q 256 420 372 300" fill="none" stroke="#3A2E00" stroke-width="26" stroke-linecap="round"/>
+</svg>
