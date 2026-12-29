@@ -37,7 +37,13 @@ BASALT_EXE = os.environ.get("BASALT_EXE", os.path.join(BASALT_DIR, r"basalt\basa
 BASALT_CONFIG = os.environ.get("BASALT_CONFIG", os.path.join(BASALT_DIR, "basalt_config.json"))
 BASALT_LOG = os.environ.get("BASALT_LOG", os.path.join(BASALT_DIR, "basalt_server.log"))
 
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".basalt_widget.json")
+# в собранном exe (PyInstaller onefile) __file__ указывает во временный
+# каталог распаковки, поэтому настройки храним рядом с самим .exe
+if getattr(sys, "frozen", False):
+    _APP_DIR = os.path.dirname(sys.executable)
+else:
+    _APP_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(_APP_DIR, ".basalt_widget.json")
 
 # порт «single instance» локального экземпляра: новый экземпляр при старте
 # подключается к старому, просит выйти и ждёт освобождения порта
@@ -368,48 +374,83 @@ _DefWndProc.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_longlong, ctype
 _DefWndProc.restype = ctypes.c_longlong
 
 
-def make_tray_icon():
-    """Рисует 32×32 .ico (прозрачный фон, ember-гексагон «соты» в палитре панели) и возвращает путь.
-    Чистый stdlib: ICO = заголовок + BMP с 32-битным BGRA и alpha."""
-    import struct, tempfile
-    size = 32
-    cx = cy = size / 2.0
+def _icon_render(size, ss=4):
+    """Рендерит один кадр иконки size×size: соты из favicon.svg панели Basalt —
+    7 pointy-top гексагонов (центральный ember-градиент + 6 серых вокруг),
+    фон прозрачный. Возвращает список bytes BGRA снизу вверх (как в BMP ICO).
+    Геометрия — из viewBox 64×64 favicon.svg (координаты уже в нём)."""
+    # гексагоны-соты: (cx, cy, цвет) — тёмный вариант палитры (трей на тёмном фоне)
+    GR = ((0x7C, 0x88, 0x93), (0x6B, 0x77, 0x82), (0x8E, 0x9A, 0xA5))
+    cells = [
+        (32.00, 32.00, None),              # центр — ember-градиент (см. ниже)
+        (53.67, 32.00, GR[0]),             # право
+        (42.83, 50.77, GR[1]),             # право-низ
+        (21.17, 50.77, GR[0]),             # лево-низ
+        (10.33, 32.00, GR[1]),             # лево
+        (21.17, 13.24, GR[2]),             # лево-верх
+        (42.83, 13.24, GR[0]),             # право-верх
+    ]
+    HR = 11.9                              # радиус гексагона сот (в единицах viewBox)
+    # ember-градиент центрального гекса: #FFC566 → #F2662B → #C9461C по диагонали bbox
+    g0 = (0xFF, 0xC5, 0x66); g1 = (0xF2, 0x66, 0x2B); g2 = (0xC9, 0x46, 0x1C)
+    bx0, bx1, by0, by1 = 21.69, 42.31, 20.10, 43.90
 
-    def hex_in(x, y, r):
-        """Принадлежит ли точка pointy-top гексагону с радиусом r (3 пары сторон)."""
-        for ang in (0.0, math.pi / 3, 2 * math.pi / 3):
-            if abs(x * math.cos(ang) + y * math.sin(ang)) > r * math.sqrt(3) / 2:
-                return False
-        return True
+    def ember_at(x, y):
+        u = (x - bx0) / (bx1 - bx0); v = (y - by0) / (by1 - by0)
+        t = max(0.0, min(1.0, (u + v) / 2.0))
+        a, b, f = (g0, g1, t / 0.55) if t <= 0.55 else (g1, g2, (t - 0.55) / 0.45)
+        return tuple(int(a[k] + (b[k] - a[k]) * f) for k in range(3))
 
-    ember = (0xF2, 0x66, 0x2B)     # --ember из палитры панели
-    dark = (0x09, 0x0B, 0x0D)      # basalt-950
-    sulfur = (0xE9, 0xC3, 0x41)    # --sulfur: ядро сот
-    px = []
-    ss = 3                                   # суперсэмплинг 3×3 — сглаженные края
-    for j in range(size):
+    u = size / 64.0                        # viewBox 64 → пиксели иконки
+    apoth = HR * math.sqrt(3) / 2          # апофема гексагона сот (в единицах viewBox)
+
+    def hex_color(px_v, py_v):
+        """Цвет точки в координатах viewBox или None (прозрачно)."""
+        for cx, cy, col in cells:
+            x = px_v - cx; y = py_v - cy
+            for ang in (0.0, math.pi / 3, 2 * math.pi / 3):     # 3 пары сторон pointy-top
+                if abs(x * math.cos(ang) + y * math.sin(ang)) > apoth:
+                    break
+            else:
+                return col if col is not None else ember_at(px_v, py_v)
+        return None
+
+    rows = []
+    for j in range(size - 1, -1, -1):      # BMP-строки идут снизу вверх
+        row = bytearray()
         for i in range(size):
-            acc_r = acc_g = acc_b = acc_a = 0
+            acc = [0, 0, 0, 0]             # r, g, b, a — суперсэмплинг ss×ss
             for sy in range(ss):
                 for sx in range(ss):
-                    x = i + (sx + 0.5) / ss - cx
-                    y = j + (sy + 0.5) / ss - cy
-                    if hex_in(x, y, 14.5):
-                        acc_r, acc_g, acc_b = ember
-                        if hex_in(x, y, 9.0):
-                            acc_r, acc_g, acc_b = dark
-                        if hex_in(x, y, 4.5):
-                            acc_r, acc_g, acc_b = sulfur
-                        acc_a += 255
+                    c = hex_color((i + (sx + 0.5) / ss) / u, (j + (sy + 0.5) / ss) / u)
+                    if c is not None:
+                        acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; acc[3] += 255
             n = ss * ss
-            px.append(bytes((acc_b // n, acc_g // n, acc_r // n, acc_a // n)))
+            row += bytes((acc[2] // n, acc[1] // n, acc[0] // n, acc[3] // n))
+        rows.append(bytes(row))
+    return rows
 
-    # пиксели BMP идут снизу вверх
-    rows = b"".join(b"".join(px[j * size + i] for i in range(size))
-                    for j in range(size - 1, -1, -1))
-    and_mask = b"\x00" * (size * 4)          # 1 bpp, выровненный до 4 байт
-    img = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, len(rows), 0, 0, 0, 0) + rows + and_mask
-    ico = struct.pack("<HHH", 0, 1, 1) + struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(img), 6 + 16) + img
+
+def make_tray_icon():
+    """Рендерит .ico с сотами из favicon.svg панели Basalt (центральный гекс с
+    ember-градиентом + 6 серых вокруг) в размерах 16/24/32/48 и возвращает путь.
+    Прозрачный фон, тёмная палитра (трей на тёмном фоне).
+    Чистый stdlib: ICO = заголовок + на каждый размер BMP с 32-битным BGRA и alpha."""
+    import struct, tempfile
+    imgs = []
+    for s in (16, 24, 32, 48):
+        rows = _icon_render(s, ss=4 if s <= 32 else 3)
+        body = b"".join(rows)
+        and_mask = b"\x00" * s * (((s + 31) // 32) * 4)   # 1 bpp, строки выровнены до 32 бит
+        bmp = struct.pack("<IiiHHIIiiII", 40, s, s * 2, 1, 32, 0, len(body), 0, 0, 0, 0) + body + and_mask
+        imgs.append((s, bmp))
+    ico = struct.pack("<HHH", 0, 1, len(imgs))
+    offset = 6 + 16 * len(imgs)
+    for s, bmp in imgs:
+        ico += struct.pack("<BBBBHHII", s, s, 0, 0, 1, 32, len(bmp), offset)
+        offset += len(bmp)
+    for s, bmp in imgs:          # сначала весь каталог, потом изображения
+        ico += bmp
     path = os.path.join(tempfile.gettempdir(), "basalt_tray.ico")
     with open(path, "wb") as f:
         f.write(ico)
@@ -636,7 +677,9 @@ RUN_NAME = "BasaltWidget"
 
 
 def _autostart_cmd():
-    """Команда автозапуска: pythonw (без консольного окна) + путь к виджету."""
+    """Команда автозапуска: в exe — сам exe, иначе pythonw + путь к виджету."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
     exe = sys.executable
     pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
     if not os.path.exists(pyw):
