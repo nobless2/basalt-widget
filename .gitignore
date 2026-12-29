@@ -1,6 +1,5 @@
 __pycache__/
 *.pyc
 .basalt_widget.json
-dist/
 build/
 *.spec
