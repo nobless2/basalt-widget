@@ -16,6 +16,7 @@ Basalt — виджет нагрузки для рабочего стола.
 import json
 import math
 import os
+import subprocess
 import sys
 import socket
 import ctypes
@@ -30,6 +31,11 @@ HOST = os.environ.get("BASEL_HOST", "192.168.220.46")
 PORT = os.environ.get("BASEL_PORT", "8080")
 BASE_URL = f"http://{HOST}:{PORT}"
 SSE_PATH = "/api/state/stream"
+
+BASALT_DIR = os.environ.get("BASALT_DIR", r"D:\AI")
+BASALT_EXE = os.environ.get("BASALT_EXE", os.path.join(BASALT_DIR, r"basalt\basalt-v0.11.0-windows-x64\bin\basalt.exe"))
+BASALT_CONFIG = os.environ.get("BASALT_CONFIG", os.path.join(BASALT_DIR, "basalt_config.json"))
+BASALT_LOG = os.environ.get("BASALT_LOG", os.path.join(BASALT_DIR, "basalt_server.log"))
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".basalt_widget.json")
 
@@ -115,8 +121,16 @@ I18N = {
         "quit": "Выход",
         "tip_offline": "Basalt — нет связи",
         "tip_loading": "Basalt — загрузка…",
+        "tip_paused": "Basalt — пауза",
         "tip_idle": "Basalt — простой",
         "tip_decode": "Basalt — decode {v:.0f} ток/с",
+        "btn_start": "▶ Запустить",
+        "btn_stop": "■ Остановить",
+        "btn_starting": "… Запуск",
+        "btn_stopping": "… Стоп",
+        "btn_pause": "⏸ Пауза",
+        "btn_resume": "▶ Продолжить",
+        "paused_state": "пауза",
     },
     "en": {
         "title": "Basalt",
@@ -142,8 +156,16 @@ I18N = {
         "quit": "Quit",
         "tip_offline": "Basalt — offline",
         "tip_loading": "Basalt — loading…",
+        "tip_paused": "Basalt — paused",
         "tip_idle": "Basalt — idle",
         "tip_decode": "Basalt — decode {v:.0f} tok/s",
+        "btn_start": "▶ Start",
+        "btn_stop": "■ Stop",
+        "btn_starting": "… Starting",
+        "btn_stopping": "… Stopping",
+        "btn_pause": "⏸ Pause",
+        "btn_resume": "▶ Resume",
+        "paused_state": "paused",
     },
 }
 
@@ -153,7 +175,7 @@ RAD   = 7.0            # радиус гексагона
 DX    = RAD * math.sqrt(3)         # шаг по X в строке
 DY    = RAD * 1.5                  # шаг между строками
 WIDGET_W = int(14 + COLS * DX + DX / 2 + 12)   # окно впритык к сотам (~319 px)
-WIDGET_H = 420                                     # без лишнего пустого места
+WIDGET_H = 454                                     # высота с панелью кнопок управления
 BG_ALPHA = 0.5                                     # прозрачность фона по умолчанию (0–1)
 HOLE = "#010101"                                   # «дырка» контента: цветовой ключ — полностью прозрачный пиксель
 ALPHA_LEVELS = (1.0, 0.75, 0.5, 0.25, 0.0)         # внутренняя НЕПРОЗРАЧНОСТЬ слоёв; в меню показывается инверсия (прозрачность): 0 % = фон видим, 100 % = фон невидим
@@ -511,7 +533,11 @@ class Feed(threading.Thread):
         self.on_state = on_state     # вызов из потока GUI-потока: (state_dict)
         self.on_conn = on_conn       # (connected: bool)
         self.stop_evt = threading.Event()
+        self.wake_evt = threading.Event()
         self.last_rx = 0.0
+
+    def wake(self):
+        self.wake_evt.set()
 
     def run(self):
         url = BASE_URL + SSE_PATH
@@ -548,13 +574,18 @@ class Feed(threading.Thread):
                             buf += ch
             except Exception:
                 pass
-            self.on_conn(False)
+            try:
+                self.on_conn(False)
+            except Exception:
+                pass            # не даём сбою обработчика убить поток чтения SSE
             if not self.stop_evt.is_set():
-                self.stop_evt.wait(backoff)
+                self.wake_evt.wait(backoff)
+                self.wake_evt.clear()
                 backoff = min(backoff * 2, 10.0)
 
     def halt(self):
         self.stop_evt.set()
+        self.wake_evt.set()
 
 
 # ---------------------------------------------------------------- виджет
@@ -577,6 +608,25 @@ def heat_at(t):
             f = 0.0 if p1 == p0 else (t - p0) / (p1 - p0)
             return "#%02x%02x%02x" % tuple(int(c0[k] + (c1[k] - c0[k]) * f) for k in range(3))
     return "#%02x%02x%02x" % HEAT_STOPS[-1][1]
+
+
+def _d(x):
+    """Словарь или пустой: кривые данные сервера (null/список/строка) не роняют отрисовку."""
+    return x if isinstance(x, dict) else {}
+
+
+def _l(x):
+    """Список или пустой."""
+    return x if isinstance(x, (list, tuple)) else []
+
+
+def _f(x):
+    """Безопасный float: не-число/NaN/inf → None."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
 
 
 # ------------------------------------------------- автозапуск с Windows
@@ -656,6 +706,11 @@ class Widget:
         self.state = None
         self.connected = False
         self.drag = (0, 0)
+        self._server_proc = None
+        self._srv_busy = None          # None | "starting" | "stopping" | "pausing"
+        self._btn_rects = {}           # {"power": (x1, y1, x2, y2), "pause": (x1, y1, x2, y2)}
+        self._hover_btn = None
+        self._pressed_btn = None
         self.heat = 0.0            # «тепло» глобальное: для ключа перерисовки
         self.cell_heat = [0.0] * CELLS   # тепло каждой соты (как XA.heat панели: τ подъёма 0.25 с, спада 1.4 с)
         self._heat_t = time.time()
@@ -873,8 +928,11 @@ class Widget:
             return
         tip = self.t("tip_offline")
         if self.connected and self.state:
-            t = (self.state.get("live") or {}).get("tok_s")
-            tip = self.t("tip_decode", v=t) if t else self.t("tip_idle")
+            if self.state.get("paused"):
+                tip = self.t("tip_paused")
+            else:
+                t = _f(_d(self.state.get("live")).get("tok_s"))
+                tip = self.t("tip_decode", v=t) if t else self.t("tip_idle")
         elif self.connected:
             tip = self.t("tip_loading")
         if tip != self._tray_tip:
@@ -903,18 +961,37 @@ class Widget:
 
     # ---- события потока данных ----
     def _on_state(self, obj):
+        if not isinstance(obj, dict):
+            return                      # сервер прислал не словарь — игнорируем, отрисовку не роняем
         self.state = obj
         # GUI-thread safety: tkinter не потокобезопасен, кладём в очередь через after
         self.root.after(0, self._mark_dirty)
 
     def _on_conn(self, ok):
         self.connected = ok
+        if ok and self._srv_busy == "starting":
+            self._srv_busy = None
+        elif not ok:
+            self.state = None
+            if self._srv_busy == "stopping":
+                self._srv_busy = None
         self.root.after(0, self._mark_dirty)
 
     def _mark_dirty(self):
         self._last_key = None
 
     def _tick(self):
+        # Цепочка тиков обязана пережить ЛЮБОЙ сбой данных: если _tick_work кинет
+        # исключение (кривой снапшот сервера и т.п.), перепланирование всё равно
+        # происходит, а _last_key=None принудит перерисовку на следующем тике —
+        # иначе холст оставался бы пустым навсегда (сторож Z-порядка тоже умер бы).
+        try:
+            self._tick_work()
+        except Exception:
+            self._last_key = None
+        self.root.after(500, self._tick)
+
+    def _tick_work(self):
         # сторож Z-порядка: если что-то «вытолкало» окно из слоя рабочего стола — пинним обратно;
         # в float-режиме проверяем, что фон не поднялся поверх контента
         if getattr(self, "on_desktop", False):
@@ -932,14 +1009,15 @@ class Widget:
         now = time.time()
         dt = max(0.0, now - self._heat_t)
         self._heat_t = now
-        em = (self.state or {}).get("experts_map") or {}
-        rates = em.get("routed") or []
-        if len(rates) == CELLS:
-            allr = sorted(rates)
-            base_r = float(allr[int(len(allr) * 0.3)] or 0)
-            scale_r = max(1.0, float(allr[min(len(allr) - 1, int(len(allr) * 0.97))] or 0) - base_r)
+        em = _d((self.state or {}).get("experts_map"))
+        rates = _l(em.get("routed"))
+        nums = [_f(v) for v in rates] if len(rates) == CELLS else []
+        if len(nums) == CELLS and all(n is not None for n in nums):
+            allr = sorted(nums)
+            base_r = allr[int(len(allr) * 0.3)]
+            scale_r = max(1.0, allr[min(len(allr) - 1, int(len(allr) * 0.97))] - base_r)
             for i in range(CELLS):
-                rv = float(rates[i]) if rates[i] and rates[i] > 0 else 0.0
+                rv = nums[i] if nums[i] > 0 else 0.0
                 tgt = max(0.0, min(1.0, (rv - base_r) / scale_r))
                 prev = self.cell_heat[i]
                 tau = 0.25 if tgt > prev else 1.4     # греемся быстро, остываем медленно
@@ -949,21 +1027,22 @@ class Widget:
         # перерисовываем только если данные изменились или тепло заметно поменялось
         # (квант даёт плавный фейд при остывании и тишину в полном покое)
         hq = min(48, int(self.heat * 24)) if self.heat > 0.004 else 0
+        paused = self._is_paused()
+        running = self._server_running()
         key = None
         if self.state is not None:
             try:
-                key = (self.connected, hq,
+                key = (self.connected, running, paused, self._srv_busy, self._hover_btn, hq,
                        json.dumps(em.get("tier"), separators=(",", ":")) if em.get("tier") else None,
                        json.dumps(em.get("recent"), separators=(",", ":"))[:200] if em.get("recent") else None)
             except Exception:
-                key = (self.connected, hq)
+                key = (self.connected, running, paused, self._srv_busy, self._hover_btn, hq)
         else:
-            key = (self.connected, hq)
+            key = (self.connected, running, paused, self._srv_busy, self._hover_btn, hq)
         if key != self._last_key:
             self._last_key = key
             self._redraw()
         self._update_tray_tip()
-        self.root.after(500, self._tick)
 
     # ---------------------------------------------------------------- построение UI
 
@@ -991,20 +1070,50 @@ class Widget:
         f_small = tkfont.Font(family="Segoe UI", size=8)
         self.f_title, self.f_big, self.f_mid, self.f_small = f_title, f_big, f_mid, f_small
 
-        # перетаскивание окна
+        # перетаскивание окна и клики по кнопкам управления
         self.canvas.bind("<ButtonPress-1>", self._drag_start)
         self.canvas.bind("<B1-Motion>", self._drag_move)
         self.canvas.bind("<ButtonRelease-1>", self._drag_up)
+        self.canvas.bind("<Motion>", self._on_motion)
+        self.canvas.bind("<Leave>", self._on_leave)
         self.canvas.bind("<Button-3>", self._menu)
         self._menu_win = tk.Menu(self.root, tearoff=0)
         self._auto_var = tk.IntVar()
         self._lang_var = tk.StringVar(value=getattr(self, "lang", "ru"))
         self._alpha_var = tk.DoubleVar(value=getattr(self, "alpha", BG_ALPHA))
 
+    def _hit_btn(self, x, y):
+        for name, (x1, y1, x2, y2) in self._btn_rects.items():
+            if x1 <= x <= x2 and y1 <= y <= y2:
+                return name
+        return None
+
+    def _on_motion(self, e):
+        hit = self._hit_btn(e.x, e.y)
+        if hit == "pause" and not self.connected:
+            hit = None
+        if hit != self._hover_btn:
+            self._hover_btn = hit
+            self.canvas.configure(cursor="hand2" if hit else "")
+            self._mark_dirty()
+
+    def _on_leave(self, _e):
+        if self._hover_btn is not None:
+            self._hover_btn = None
+            self.canvas.configure(cursor="")
+            self._mark_dirty()
+
     def _drag_start(self, e):
+        hit = self._hit_btn(e.x, e.y)
+        if hit is not None:
+            self._pressed_btn = hit
+            return
+        self._pressed_btn = None
         self.drag = (e.x, e.y)
 
     def _drag_move(self, e):
+        if self._pressed_btn is not None:
+            return
         if getattr(self, "on_desktop", False):
             # слой рабочего стола: перемещаем через SetWindowPos (координаты экрана),
             # сохраняя привязку к Progman в Z-порядке
@@ -1031,7 +1140,131 @@ class Widget:
             self.bgwin.geometry(f"+{x}+{y}")
 
     def _drag_up(self, e):
+        if self._pressed_btn is not None:
+            btn = self._pressed_btn
+            self._pressed_btn = None
+            if self._hit_btn(e.x, e.y) == btn:
+                if btn == "power":
+                    self._toggle_server()
+                elif btn == "pause":
+                    self._toggle_pause()
+            return
         self._save_geo()
+
+    # ---------------------------------------------------------------- управление сервером
+
+    def _is_paused(self):
+        return bool((self.state or {}).get("paused"))
+
+    def _server_running(self):
+        return self.connected or (self._server_proc is not None and self._server_proc.poll() is None)
+
+    def _toggle_server(self):
+        if self._srv_busy is not None:
+            return
+        if self._server_running():
+            self._srv_busy = "stopping"
+            self._mark_dirty()
+            proc = self._server_proc
+
+            def stop_worker():
+                no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                try:
+                    if proc is not None and proc.poll() is None:
+                        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                                       creationflags=no_win, capture_output=True, timeout=10)
+                except Exception:
+                    pass
+                try:
+                    ps_cmd = (
+                        "Get-CimInstance Win32_Process | "
+                        "Where-Object { $_.Name -eq 'basalt.exe' -or "
+                        "($_.Name -eq 'python.exe' -and $_.CommandLine -match 'serve\\.server') } | "
+                        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+                    )
+                    subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd],
+                                   creationflags=no_win, capture_output=True, timeout=10)
+                except Exception:
+                    pass
+                def done():
+                    self._server_proc = None
+                    self.connected = False
+                    self.state = None
+                    if self._srv_busy == "stopping":
+                        self._srv_busy = None
+                    self._mark_dirty()
+                self.root.after(0, done)
+
+            threading.Thread(target=stop_worker, daemon=True).start()
+        else:
+            self._srv_busy = "starting"
+            self._mark_dirty()
+
+            def start_worker():
+                no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                new_grp = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                try:
+                    log_dir = os.path.dirname(BASALT_LOG)
+                    if log_dir:
+                        os.makedirs(log_dir, exist_ok=True)
+                    with open(BASALT_LOG, "a", encoding="utf-8", errors="replace") as log_f:
+                        proc = subprocess.Popen(
+                            [BASALT_EXE, "serve", "--config", BASALT_CONFIG,
+                             "--host", "0.0.0.0", "--reasoning-effort", "none"],
+                            cwd=BASALT_DIR,
+                            stdout=log_f,
+                            stderr=subprocess.STDOUT,
+                            creationflags=no_win | new_grp,
+                        )
+                    self._server_proc = proc
+                    self.feed.wake()
+                    deadline = time.time() + 45.0
+                    while time.time() < deadline:
+                        if self.connected:
+                            break
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.3)
+                except Exception:
+                    pass
+                def done():
+                    if self._srv_busy == "starting":
+                        self._srv_busy = None
+                    self._mark_dirty()
+                self.root.after(0, done)
+
+            threading.Thread(target=start_worker, daemon=True).start()
+
+    def _toggle_pause(self):
+        if not self.connected or self._srv_busy is not None:
+            return
+        want_wake = self._is_paused()
+        self._srv_busy = "pausing"
+        self._mark_dirty()
+
+        def pause_worker():
+            path = "/wake" if want_wake else "/pause"
+            ok = False
+            try:
+                req = urllib.request.Request(
+                    BASE_URL + path,
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    ok = 200 <= r.status < 300
+            except Exception:
+                pass
+            def done():
+                if ok and isinstance(self.state, dict):
+                    self.state["paused"] = not want_wake
+                if self._srv_busy == "pausing":
+                    self._srv_busy = None
+                self._mark_dirty()
+            self.root.after(0, done)
+
+        threading.Thread(target=pause_worker, daemon=True).start()
 
     def _reposition(self):
         """После смены режима окно могло потерять позицию — ставим сохранённую."""
@@ -1070,6 +1303,13 @@ class Widget:
     def _menu(self, e):
         m = self._menu_win
         m.delete(0, "end")          # пересобираем на текущем языке
+        pwr_lbl = (self.t("btn_stop") if self._server_running() else self.t("btn_start"))
+        m.add_command(label=pwr_lbl, command=self._toggle_server,
+                      state="disabled" if self._srv_busy else "normal")
+        pau_lbl = self.t("btn_resume") if self._is_paused() else self.t("btn_pause")
+        m.add_command(label=pau_lbl, command=self._toggle_pause,
+                      state="normal" if (self.connected and not self._srv_busy) else "disabled")
+        m.add_separator()
         m.add_command(label=self.t("hide_desktop") if self.on_desktop else self.t("over_windows"),
                       command=self._toggle_desktop)
         self._auto_var.set(1 if autostart_enabled() else 0)   # актуальное состояние
@@ -1112,7 +1352,13 @@ class Widget:
 
         # ---- шапка ----
         y = 10
-        dot = "#A3B84B" if self.connected else "#D93A5B"   # olivine / garnet из палитры панели
+        paused = self._is_paused()
+        if not self.connected:
+            dot = "#D93A5B"                                 # garnet: нет связи
+        elif paused:
+            dot = "#E9C341"                                 # серный: на паузе
+        else:
+            dot = "#A3B84B"                                 # olivine: работает
         # Кружок ставим по оптическому центру заголовка: не по центру bbox (внизу которого
         # пустое место под выносные элементы), а на пол-высоты прописных выше базовой линии.
         fm = self.f_title.metrics()                          # {'ascent':…, 'descent':…, 'linespace':…}
@@ -1123,55 +1369,56 @@ class Widget:
         c.create_text(28, y, anchor="w", fill=FG, font=self.f_title, text=self.t("title"))
         if st:
             model = "qwen4"
-            for m in st.get("models") or []:
-                if isinstance(m, dict) and m.get("status", {}).get("value") == "loaded":
+            for m in _l(st.get("models")):
+                if isinstance(m, dict) and _d(m.get("status")).get("value") == "loaded":
                     model = m.get("id", model)
-            c.create_text(W - 12, y, anchor="e", fill=FG_DIM, font=self.f_small,
-                          text=f"{model} · {st.get('live', {}).get('state', '—')}")
+            state_txt = self.t("paused_state") if paused else (_d(st.get("live")).get("state") or "—")
+            state_col = "#E9C341" if paused else FG_DIM
+            c.create_text(W - 12, y, anchor="e", fill=state_col, font=self.f_small,
+                          text=f"{model} · {state_txt}")
         else:
             c.create_text(W - 12, y, anchor="e", fill=FG_DIM, font=self.f_small,
-                          text=self.t("connecting"))
+                          text=self.t("btn_starting") if self._srv_busy == "starting" else self.t("connecting"))
 
         # ---- скорость Decode ----
         y += 26
-        tok_s = None
-        if st:
-            tok_s = (st.get("live") or {}).get("tok_s")
+        live = _d(_d(st).get("live"))
+        tok_s = _f(live.get("tok_s"))
         big = f"{tok_s:.0f}" if tok_s else "—"
         c.create_text(12, y, anchor="w", fill=FG, font=self.f_big, text=big)
         c.create_text(70, y + 14, anchor="w", fill=FG_DIM, font=self.f_small, text=self.t("tok_label"))
         # prefill
-        pre = (st or {}).get("live", {}).get("prefill_tok_s_mean")
+        pre = _f(live.get("prefill_tok_s_mean"))
         c.create_text(W - 12, y + 6, anchor="e", fill=FG_DIM, font=self.f_mid,
                       text=self.t("prefill", v=pre) if pre else self.t("prefill_none"))
         # очередь
-        live = (st or {}).get("live") or {}
+        slots = _d(live.get("slots"))
         q = live.get("queued") or 0
-        act = (live.get("slots") or {}).get("active")
-        tot = (live.get("slots") or {}).get("total")
+        act = slots.get("active")
+        tot = slots.get("total")
         if act is not None:
             c.create_text(W - 12, y + 22, anchor="e", fill=FG_DIM, font=self.f_small,
                           text=self.t("slots", a=act, t=tot, q=q))
 
         # ---- спарклайн истории decode ----
         y += 34
-        hist = ((st or {}).get("history") or {}).get("tok_s") or []
+        hist = _l(_d((st or {}).get("history")).get("tok_s"))
         self._sparkline(c, 12, y, W - 24, 26, hist[-60:], FG_DIM, "#F2662B")
 
         # ---- железо ----
         y += 34
-        hw = (st or {}).get("hardware") or {}
-        gpus = hw.get("gpus") or []
-        g = gpus[0] if gpus else {}
+        hw = _d((st or {}).get("hardware"))
+        gpus = _l(hw.get("gpus"))
+        g = _d(gpus[0]) if gpus else {}
         name = ""
-        hs = (st or {}).get("hardware_static") or {}
-        for gg in hs.get("gpus") or []:
-            name = gg.get("name", "")
+        hs = _d((st or {}).get("hardware_static"))
+        for gg in _l(hs.get("gpus")):
+            name = _d(gg).get("name", "")
             break
         util = g.get("util")
         temp = g.get("temp")
-        pwr  = g.get("power"); plim = g.get("power_limit")
-        mu, mt = g.get("mem_used"), g.get("mem_total")
+        pwr  = _f(g.get("power")); plim = _f(g.get("power_limit"))
+        mu, mt = _f(g.get("mem_used")), _f(g.get("mem_total"))
         bits = []
         if name: bits.append(name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", ""))
         if util is not None: bits.append(f"GPU {util}%")
@@ -1179,7 +1426,7 @@ class Widget:
         if pwr is not None and plim: bits.append(f"{pwr:.0f}/{plim:.0f} {self.t('watt')}")
         c.create_text(12, y, anchor="w", fill=FG_DIM, font=self.f_small,
                       text=" · ".join(bits) if bits else self.t("hw_none"))
-        cpu = hw.get("cpu")
+        cpu = _f(hw.get("cpu"))
         if cpu is not None:
             c.create_text(W - 12, y, anchor="e", fill=FG_DIM, font=self.f_small, text=f"CPU {cpu:.0f}%")
         # вторая строка железа: VRAM
@@ -1191,14 +1438,15 @@ class Widget:
 
         # ---- соты: карта экспертов ----
         y += 22
-        em = (st or {}).get("experts_map") or {}
-        tier = em.get("tier") or []
-        recent = em.get("recent") or []
-        routed = em.get("routed") or []
+        em = _d((st or {}).get("experts_map"))
+        tier = _l(em.get("tier"))
+        recent = _l(em.get("recent"))
+        routed = _l(em.get("routed"))
         # гекс-сетка 24×24 = 576 ячеек (pointy-top), размеры — из констант окна
         rad, dx, dy = RAD, DX, DY
         # «камень» — как drawExpertMap панели: прозрачность ячейки от «recent» относительно медианы
-        med = sorted(recent)[len(recent) >> 1] if recent else 0.0
+        rec_nums = [v for v in recent if isinstance(v, (int, float))]
+        med = sorted(rec_nums)[len(rec_nums) >> 1] if rec_nums else 0.0
         heat = self.cell_heat            # ember-тепло каждой соты (XA.heat панели)
         hot = sum(1 for h in heat if h > 0.5)
 
@@ -1212,7 +1460,9 @@ class Widget:
             t = tier[i] if i < len(tier) else None
             # «камень» (.map polygon): VRAM серебряный, GPU фиолетовый, fill-opacity .14..0.4;
             # CPU/SSD в режиме карты — тёмная_fill (#12161A) со сланцевой обводкой (#56616C)
-            v_rec = recent[i] if i < len(recent) else 0.0
+            v_rec = _f(recent[i]) if i < len(recent) else None
+            if v_rec is None:
+                v_rec = 0.0
             op = (0.14 + 0.26 * (1 - math.exp(-(v_rec / med) / 6))) if (med and v_rec) else 0.14
             if t == 0:
                 stone, outline = mix(BG, TIER_COLORS[0], op), ""
@@ -1244,6 +1494,42 @@ class Widget:
         c.create_text(W - 12, y + 4, anchor="e", fill=FG_DIM, font=self.f_small,
                       text=self.t("hot", n=hot))
 
+        # ---- кнопки управления (Запуск/Остановка и Пауза/Продолжить) ----
+        y += 18
+        gap = 8
+        btn_w = (W - 24 - gap) / 2
+        btn_h = 24
+        x1, x2 = 12, 12 + btn_w
+        x3, x4 = x2 + gap, W - 12
+        self._btn_rects = {
+            "power": (x1, y, x2, y + btn_h),
+            "pause": (x3, y, x4, y + btn_h),
+        }
+
+        running = self._server_running()
+        if self._srv_busy == "starting":
+            pwr_txt, pwr_col, pwr_brd = self.t("btn_starting"), "#E9C341", "#5A4E22"
+        elif self._srv_busy == "stopping":
+            pwr_txt, pwr_col, pwr_brd = self.t("btn_stopping"), "#D93A5B", "#5C2230"
+        elif running:
+            pwr_txt, pwr_col, pwr_brd = self.t("btn_stop"), "#E57373", "#4A252B"
+        else:
+            pwr_txt, pwr_col, pwr_brd = self.t("btn_start"), "#A3B84B", "#394420"
+        pwr_bg = "#1A2026" if self._hover_btn == "power" else PANEL
+        c.create_rectangle(x1, y, x2, y + btn_h, fill=pwr_bg, outline=pwr_brd, width=1)
+        c.create_text((x1 + x2) / 2, y + btn_h / 2, fill=pwr_col, font=self.f_small, text=pwr_txt)
+
+        if not self.connected:
+            pau_txt, pau_col, pau_brd, pau_bg = self.t("btn_pause"), "#49525B", "#232A31", PANEL
+        elif paused:
+            pau_txt, pau_col, pau_brd = self.t("btn_resume"), "#E9C341", "#5A4E22"
+            pau_bg = "#1A2026" if self._hover_btn == "pause" else PANEL
+        else:
+            pau_txt, pau_col, pau_brd = self.t("btn_pause"), FG, "#2F3840"
+            pau_bg = "#1A2026" if self._hover_btn == "pause" else PANEL
+        c.create_rectangle(x3, y, x4, y + btn_h, fill=pau_bg, outline=pau_brd, width=1)
+        c.create_text((x3 + x4) / 2, y + btn_h / 2, fill=pau_col, font=self.f_small, text=pau_txt)
+
     def _hex_pts(self, cx, cy, r):
         pts = []
         for a in range(6):
@@ -1254,18 +1540,25 @@ class Widget:
 
     def _sparkline(self, c, x, y, w, h, data, dim, color):
         c.create_rectangle(x, y, x + w, y + h, fill=PANEL, outline="")
+        data = [v for v in data if isinstance(v, (int, float))]
         if not data:
             c.create_text(x + w / 2, y + h / 2, fill=FG_DIM, font=self.f_small,
                           text=self.t("no_history"))
             return
         n = len(data)
         vmax = max(max(data), 1.0)
-        pts = []
-        for i, v in enumerate(data):
-            px = x + (i / max(1, n - 1)) * w
-            py = y + h - (v / vmax) * (h - 4) - 2
-            pts.extend((px, py))
-        c.create_line(pts, fill=color, width=1)
+        if n == 1:      # одна точка — line не принять (нужно >=4 координат)
+            px = x + w / 2
+            py = y + h - (data[0] / vmax) * (h - 4) - 2
+            c.create_oval(px - 1.5, py - 1.5, px + 1.5, py + 1.5,
+                          fill=color, outline="")
+        else:
+            pts = []
+            for i, v in enumerate(data):
+                px = x + (i / (n - 1)) * w
+                py = y + h - (v / vmax) * (h - 4) - 2
+                pts.extend((px, py))
+            c.create_line(pts, fill=color, width=1)
         c.create_text(x + 4, y + 2, anchor="nw", fill=dim, font=self.f_small,
                       text=self.t("spark", v=vmax))
 
